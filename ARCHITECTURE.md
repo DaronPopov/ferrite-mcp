@@ -17,9 +17,6 @@ shell-bin
   -> shell-lexer
   -> shell-hooks
   -> shell-core
-
-third_party/warp-ui is vendored UI framework code and is not part of the core
-runtime dependency chain yet.
 ```
 
 The practical dependency rules are stricter than the drawing:
@@ -36,8 +33,6 @@ The practical dependency rules are stricter than the drawing:
   control, and machine integration tools. It may depend on `shell-core`, but it
   must not leak MCP concepts into lower crates.
 - `shell-bin`: composition and CLI entrypoints only.
-- `third_party/warp-ui`: isolated vendored UI framework. App-facing UI crates
-  should be introduced separately before any runtime crate depends on Warp UI.
 
 ## No Feature Leakage
 
@@ -74,21 +69,6 @@ Shared logic should live in a clearly named neutral module only when at least tw
 domains genuinely need it. Do not put domain-specific behavior into neutral
 helpers just to avoid a parameter.
 
-## UI Integration Boundary
-
-Warp UI should not be wired directly into `shell-mcp` or `shell-runtime`.
-Introduce an app-facing crate when the UI work starts, for example:
-
-```text
-shell-app
-  -> shell-mcp-client or shell-agent-service
-  -> shell-tui / warpui
-```
-
-The UI layer should consume typed runtime/session state and emit typed commands.
-It should not call individual MCP tool modules directly. That keeps Codex,
-Claude Code, CLI, TUI, and future GUI frontends using the same runtime contract.
-
 ## Enforcement
 
 Run:
@@ -98,4 +78,4 @@ Run:
 ```
 
 The script checks the current crate dependency boundary rules and rejects obvious
-upward dependencies or premature Warp UI coupling.
+upward dependencies.

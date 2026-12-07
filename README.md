@@ -43,11 +43,6 @@ Current workspace members:
 - `crates/shell-bin`
 - `crates/xtask`
 
-The vendored Warp UI slice lives outside the main workspace at
-`third_party/warp-ui`. The root workspace exposes `warpui` and `warpui_core` as
-workspace dependencies, but the copied upstream crates keep their own workspace
-so their pinned toolchain and support crates do not leak into the server build.
-
 The crate boundaries are part of the design, not just folder organization. See
 [ARCHITECTURE.md](ARCHITECTURE.md) and run `./scripts/check-boundaries.sh`
 before moving functionality between layers.
@@ -68,12 +63,9 @@ Available checks:
 
 - `check-main`: boundary checks, root workspace `cargo check`, and `shell-mcp`
   tests
-- `check-ui`: vendored Warp UI `warpui` library check
 - `check-macos`: root workspace checks for installed macOS Rust targets
 
-The main Ferrite workspace is intended to build on Linux and macOS. The Warp UI
-macOS target check requires Apple SDK headers and `xcrun`/`metal`, so it is
-skipped automatically when run from Linux.
+The main Ferrite workspace is intended to build on Linux and macOS.
 
 ## Main Capabilities
 

@@ -46,12 +46,6 @@ check_no_any_deps shell-runtime shell-tui shell-mcp shell-bin
 check_no_any_deps shell-tui shell-runtime shell-mcp shell-bin
 check_no_any_deps shell-mcp shell-lexer shell-parser shell-runtime shell-hooks shell-tui shell-bin
 
-# Warp UI is intentionally vendored but not wired into runtime/MCP/TUI yet.
-for crate in shell-core shell-lexer shell-parser shell-runtime shell-hooks shell-tui shell-mcp; do
-  check_no_dep "$crate" "warpui"
-  check_no_dep "$crate" "warpui_core"
-done
-
 rm -f /tmp/ferrite-boundary-hit.$$
 
 if [[ "$fail" -ne 0 ]]; then
