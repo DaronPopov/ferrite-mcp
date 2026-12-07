@@ -21,6 +21,8 @@ use serde_json::{json, Value};
 
 use crate::protocol::{InboundMessage, Response, ToolResult, ERR_INTERNAL, ERR_PARSE};
 use crate::tools;
+use crate::tools::dynamic::{DynamicRegistry, DynamicTool};
+use crate::tools::state::lock_mutex;
 
 /// Default response cap. Override per-call with `max_chars=0` for unlimited.
 const DEFAULT_MAX_CHARS: usize = 8192;
@@ -191,6 +193,7 @@ pub struct McpServer {
     pub store: Arc<JobStore>,
     pub pipelines: Arc<PipelineStore>,
     pub metrics: Arc<ServerMetrics>,
+    dynamic_tools: Arc<Mutex<DynamicRegistry>>,
     scheduler: Arc<ExecutionScheduler>,
 }
 
@@ -211,6 +214,7 @@ impl McpServer {
             store,
             pipelines,
             metrics: Arc::new(ServerMetrics::default()),
+            dynamic_tools: Arc::new(Mutex::new(DynamicRegistry::load())),
             scheduler: Arc::new(ExecutionScheduler::default()),
         }
     }
@@ -349,7 +353,15 @@ impl McpServer {
     }
 
     fn handle_tools_list(&self) -> Result<Value, String> {
-        Ok(json!({ "tools": tools::all_tool_definitions() }))
+        let mut listed: Vec<Value> = tools::all_tool_definitions()
+            .into_iter()
+            .map(|tool| serde_json::to_value(tool).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+        for tool in registry.tools.values() {
+            listed.push(tool.to_value());
+        }
+        Ok(json!({ "tools": listed }))
     }
 
     fn handle_tools_call(&self, params: Option<&Value>) -> Result<Value, String> {
@@ -804,7 +816,98 @@ impl McpServer {
             "health" => tools::health::health(args, &self.metrics, &self.state, &self.store),
             // Environment pre-flight
             "env_doctor" => tools::env_doctor::env_doctor(args),
-            _ => Err(format!("unknown tool: {name}")),
+            // Dynamic tool registry
+            "tool_define" => self.tool_define(args),
+            "tool_undefine" => self.tool_undefine(args),
+            "tool_list_dynamic" => self.tool_list_dynamic(),
+            _ => self.call_dynamic_tool(name, args),
+        }
+    }
+
+    fn tool_define(&self, args: &Value) -> Result<ToolResult, String> {
+        let name = args["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or("tool_define: missing 'name'")?;
+        if name.chars().any(char::is_whitespace) {
+            return Err("tool_define: name must not contain whitespace".to_owned());
+        }
+        if tools::all_tool_definitions()
+            .iter()
+            .any(|tool| tool.name == name)
+        {
+            return Err(format!("tool_define: '{name}' collides with a built-in tool"));
+        }
+        let description = args["description"].as_str().unwrap_or("").to_owned();
+        let command = args["command"]
+            .as_str()
+            .filter(|command| !command.trim().is_empty())
+            .ok_or("tool_define: missing 'command'")?
+            .to_owned();
+        let params = args
+            .get("params")
+            .filter(|params| params.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        let timeout_secs = args["timeout_secs"].as_u64().unwrap_or(60);
+        let tool = DynamicTool {
+            name: name.to_owned(),
+            description,
+            params,
+            command,
+            timeout_secs,
+        };
+        let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+        registry.register(tool)?;
+        Ok(ToolResult::json(&json!({
+            "registered": name,
+            "timeout_secs": timeout_secs,
+        })))
+    }
+
+    fn tool_undefine(&self, args: &Value) -> Result<ToolResult, String> {
+        let name = args["name"]
+            .as_str()
+            .ok_or("tool_undefine: missing 'name'")?;
+        let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+        let removed = registry.unregister(name)?;
+        Ok(ToolResult::json(&json!({
+            "name": name,
+            "removed": removed,
+        })))
+    }
+
+    fn tool_list_dynamic(&self) -> Result<ToolResult, String> {
+        let registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+        let mut tools: Vec<&DynamicTool> = registry.tools.values().collect();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        let listed: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "command": tool.command,
+                    "params": tool.params,
+                    "timeout_secs": tool.timeout_secs,
+                })
+            })
+            .collect();
+        Ok(ToolResult::json(&json!({
+            "count": listed.len(),
+            "tools": listed,
+        })))
+    }
+
+    fn call_dynamic_tool(&self, name: &str, args: &Value) -> Result<ToolResult, String> {
+        let tool = {
+            let registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+            registry.tools.get(name).cloned()
+        };
+        match tool {
+            Some(tool) => tool.exec(args),
+            None => Err(format!("unknown tool: {name}")),
         }
     }
 }

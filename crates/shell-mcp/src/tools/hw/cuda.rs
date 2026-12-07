@@ -328,17 +328,65 @@ fn probe_bin(name: &str, version_args: &[&str]) -> Value {
 
 fn which_bin(name: &str) -> Option<String> {
     let path_var = std::env::var("PATH").unwrap_or_default();
-    path_var
+    let path_dirs = path_var
         .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(d).join(name))
-        .find(|p| {
-            use std::os::unix::fs::PermissionsExt;
-            p.metadata()
-                .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-                .unwrap_or(false)
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+
+    // CUDA toolchains are frequently installed outside PATH (services and
+    // editors often inherit a minimal environment), so probe the standard
+    // install roots after PATH: $CUDA_HOME/bin, $CUDA_PATH/bin,
+    // /usr/local/cuda/bin, /usr/local/cuda-*/bin (newest first), /opt/cuda/bin.
+    let mut fallback_dirs = Vec::new();
+    for var in ["CUDA_HOME", "CUDA_PATH"] {
+        if let Ok(root) = std::env::var(var) {
+            if !root.is_empty() {
+                fallback_dirs.push(PathBuf::from(root).join("bin"));
+            }
+        }
+    }
+    fallback_dirs.push(PathBuf::from("/usr/local/cuda/bin"));
+    let mut versioned: Vec<PathBuf> = fs::read_dir("/usr/local")
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(|name| name.starts_with("cuda-"))
+                        .unwrap_or(false)
+                })
+                .map(|path| path.join("bin"))
+                .collect()
         })
-        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    versioned.sort_by(|a, b| cuda_version_key(b).cmp(&cuda_version_key(a)));
+    fallback_dirs.extend(versioned);
+    fallback_dirs.push(PathBuf::from("/opt/cuda/bin"));
+
+    path_dirs
+        .chain(fallback_dirs)
+        .map(|dir| dir.join(name))
+        .find(|path| is_executable(path))
+        .map(|path| path.display().to_string())
+}
+
+fn cuda_version_key(path: &Path) -> Vec<u64> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .trim_start_matches("cuda-")
+        .split('.')
+        .map(|part| part.parse().unwrap_or(0))
+        .collect()
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 fn collect_files(root: &Path, exts: &[&str], max_results: usize) -> Vec<String> {
@@ -659,6 +707,27 @@ fn extract_notes(stdout: &str, stderr: &str) -> Vec<String> {
 mod tests {
     use super::classify_cuda_failure;
     use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn cuda_version_key_orders_numerically() {
+        let mut versions = vec![
+            PathBuf::from("/usr/local/cuda-12.9"),
+            PathBuf::from("/usr/local/cuda-12.10"),
+            PathBuf::from("/usr/local/cuda-13"),
+            PathBuf::from("/usr/local/cuda-9.0"),
+        ];
+        versions.sort_by(|a, b| super::cuda_version_key(b).cmp(&super::cuda_version_key(a)));
+        assert_eq!(
+            versions,
+            vec![
+                PathBuf::from("/usr/local/cuda-13"),
+                PathBuf::from("/usr/local/cuda-12.10"),
+                PathBuf::from("/usr/local/cuda-12.9"),
+                PathBuf::from("/usr/local/cuda-9.0"),
+            ]
+        );
+    }
 
     #[test]
     fn classify_cuda_failure_detects_illegal_memory_access() {
