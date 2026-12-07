@@ -135,7 +135,10 @@ pub struct DynamicRegistry {
 impl DynamicRegistry {
     /// Load from disk, falling back to empty registry if missing or corrupt.
     pub fn load() -> Self {
-        let path = registry_path();
+        Self::load_from(registry_path())
+    }
+
+    pub(crate) fn load_from(path: PathBuf) -> Self {
         let tools = if path.exists() {
             std::fs::read_to_string(&path)
                 .ok()

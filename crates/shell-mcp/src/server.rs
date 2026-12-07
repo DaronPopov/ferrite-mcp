@@ -194,12 +194,14 @@ pub struct McpServer {
     pub pipelines: Arc<PipelineStore>,
     pub metrics: Arc<ServerMetrics>,
     dynamic_tools: Arc<Mutex<DynamicRegistry>>,
+    notification_tx: Arc<Mutex<Option<Sender<RunEvent>>>>,
     scheduler: Arc<ExecutionScheduler>,
 }
 
 enum RunEvent {
     Input(String),
     Response(Response),
+    Notification(Value),
     InputClosed,
     ReaderError(String),
 }
@@ -215,6 +217,7 @@ impl McpServer {
             pipelines,
             metrics: Arc::new(ServerMetrics::default()),
             dynamic_tools: Arc::new(Mutex::new(DynamicRegistry::load())),
+            notification_tx: Arc::new(Mutex::new(None)),
             scheduler: Arc::new(ExecutionScheduler::default()),
         }
     }
@@ -224,6 +227,7 @@ impl McpServer {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         let (tx, rx) = mpsc::channel::<RunEvent>();
+        *lock_mutex(&self.notification_tx, "notification sender") = Some(tx.clone());
 
         let reader_tx = tx.clone();
         thread::spawn(move || {
@@ -279,6 +283,9 @@ impl McpServer {
                     in_flight = in_flight.saturating_sub(1);
                     Self::write_response(&mut out, &resp)?;
                 }
+                RunEvent::Notification(notification) => {
+                    Self::write_notification(&mut out, &notification)?;
+                }
                 RunEvent::InputClosed => {
                     input_closed = true;
                 }
@@ -294,6 +301,7 @@ impl McpServer {
 
         self.store.persist_all();
         std::thread::sleep(std::time::Duration::from_millis(150));
+        *lock_mutex(&self.notification_tx, "notification sender") = None;
         Ok(())
     }
 
@@ -301,6 +309,12 @@ impl McpServer {
         let s = serde_json::to_string(resp).unwrap_or_else(|e| {
             format!(r#"{{"jsonrpc":"2.0","error":{{"code":-32603,"message":"{e}"}}}}"#)
         });
+        writeln!(out, "{s}")?;
+        out.flush()
+    }
+
+    fn write_notification(out: &mut impl Write, notification: &Value) -> std::io::Result<()> {
+        let s = serde_json::to_string(notification).map_err(std::io::Error::other)?;
         writeln!(out, "{s}")?;
         out.flush()
     }
@@ -858,8 +872,11 @@ impl McpServer {
             command,
             timeout_secs,
         };
-        let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
-        registry.register(tool)?;
+        {
+            let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+            registry.register(tool)?;
+        }
+        self.notify_tools_changed();
         Ok(ToolResult::json(&json!({
             "registered": name,
             "timeout_secs": timeout_secs,
@@ -870,12 +887,27 @@ impl McpServer {
         let name = args["name"]
             .as_str()
             .ok_or("tool_undefine: missing 'name'")?;
-        let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
-        let removed = registry.unregister(name)?;
+        let removed = {
+            let mut registry = lock_mutex(&self.dynamic_tools, "dynamic tools");
+            registry.unregister(name)?
+        };
+        if removed {
+            self.notify_tools_changed();
+        }
         Ok(ToolResult::json(&json!({
             "name": name,
             "removed": removed,
         })))
+    }
+
+    fn notify_tools_changed(&self) {
+        let sender = lock_mutex(&self.notification_tx, "notification sender").clone();
+        if let Some(sender) = sender {
+            let _ = sender.send(RunEvent::Notification(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/tools/list_changed",
+            })));
+        }
     }
 
     fn tool_list_dynamic(&self) -> Result<ToolResult, String> {
@@ -1024,12 +1056,13 @@ fn current_rss_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ExecutionScheduler, HealthSnapshot, McpServer, RecyclePolicy, ToolConcurrencyLane,
-        ToolExecutionPolicy,
+        ExecutionScheduler, HealthSnapshot, McpServer, RecyclePolicy, RunEvent,
+        ToolConcurrencyLane, ToolExecutionPolicy,
     };
     use crate::job_store::JobStoreStats;
+    use crate::tools::dynamic::DynamicRegistry;
     use serde_json::json;
-    use std::sync::Arc;
+    use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
 
     fn snapshot() -> HealthSnapshot {
@@ -1153,6 +1186,56 @@ mod tests {
             policy.resource_keys,
             vec!["path:/tmp/a.txt".to_owned(), "path:/tmp/b.txt".to_owned()]
         );
+    }
+
+    #[test]
+    fn tool_define_and_undefine_notify_tools_changed() {
+        let server = McpServer::new();
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite_dynamic_tools_notify_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        *server.dynamic_tools.lock().unwrap() =
+            DynamicRegistry::load_from(dir.join("dynamic_tools.json"));
+
+        let (tx, rx) = mpsc::channel();
+        *server.notification_tx.lock().unwrap() = Some(tx);
+
+        server
+            .call_tool(
+                "tool_define",
+                &json!({
+                    "name": "probe_tool",
+                    "description": "probe",
+                    "command": "echo hi",
+                }),
+            )
+            .unwrap();
+        match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+            RunEvent::Notification(notification) => {
+                assert_eq!(notification["jsonrpc"], "2.0");
+                assert_eq!(notification["method"], "notifications/tools/list_changed");
+            }
+            _ => panic!("expected tools/list_changed after define"),
+        }
+
+        server
+            .call_tool("tool_undefine", &json!({ "name": "probe_tool" }))
+            .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            RunEvent::Notification(_)
+        ));
+
+        // Undefining an unregistered name changes nothing, so no notification.
+        server
+            .call_tool("tool_undefine", &json!({ "name": "probe_tool" }))
+            .unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
