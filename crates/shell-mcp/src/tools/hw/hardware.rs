@@ -694,12 +694,14 @@ pub fn occupancy_calc(args: &Value) -> Result<ToolResult, String> {
     let active_warps_by_threads = blocks_by_threads * warps_per_block;
 
     // ── Limiter 2: shared memory ──────────────────────────────────────────────
-    let (blocks_by_smem, active_warps_by_smem) = if shared_mem_bytes == 0 {
-        (arch.max_blocks_per_sm, arch.max_warps_per_sm)
-    } else {
-        let b = (arch.max_smem_per_sm / shared_mem_bytes).min(arch.max_blocks_per_sm);
-        (b, b * warps_per_block)
-    };
+    let (blocks_by_smem, active_warps_by_smem) =
+        match arch.max_smem_per_sm.checked_div(shared_mem_bytes) {
+            Some(blocks) => {
+                let blocks = blocks.min(arch.max_blocks_per_sm);
+                (blocks, blocks * warps_per_block)
+            }
+            None => (arch.max_blocks_per_sm, arch.max_warps_per_sm),
+        };
 
     // ── Limiter 3: registers ──────────────────────────────────────────────────
     let (blocks_by_regs, active_warps_by_regs) = if regs_per_thread == 0 {
@@ -741,7 +743,7 @@ pub fn occupancy_calc(args: &Value) -> Result<ToolResult, String> {
 
     // ── Recommendations ───────────────────────────────────────────────────────
     let mut tips = Vec::new();
-    if threads_per_block % warp_size != 0 {
+    if !threads_per_block.is_multiple_of(warp_size) {
         tips.push(format!(
             "threads_per_block ({threads_per_block}) is not a multiple of warp size ({warp_size}) — \
              {} threads wasted per block",

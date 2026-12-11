@@ -23,11 +23,16 @@ use shell_runtime::{executor::Executor, signals};
 use shell_tui::readline::{Readline, ReadlineEvent};
 use toml::value::Table;
 
+mod projections;
+
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
     match args.first().map(String::as_str) {
         Some("--mcp") => run_mcp(),
+        Some("runtime" | "canvas" | "projections") => projections::run(&args),
+        Some("__projection_runtime") => ferrite_projections::serve(),
+        Some("__projection_worker") => ferrite_projections::worker(&args[1..]),
         Some("-c") => run_command(args.get(1).map(String::as_str).unwrap_or("")),
         Some("config") => run_config(&args[1..]),
         Some("install") => run_install(),

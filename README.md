@@ -10,7 +10,65 @@ It is not a cloud service and not a language-model wrapper. The core design is:
 
 - `shell-mcp`: MCP server and tool surface
 - `shell-bin`: `ferrite` CLI entrypoint
+- `ferrite-projections`: persistent projection registry and managed GH.io viewer
 - `shell-runtime`, `shell-parser`, `shell-lexer`, `shell-core`, `shell-hooks`, `shell-tui`: local shell/runtime support
+
+## Persistent projections
+
+The Linux projection distribution includes Ferrite, a pinned native GH.io
+Projections component with embedded browser assets, and its license notices.
+Keep the files together and put that directory on PATH. The viewer uses a
+system browser. Extraction runs in a Git checkout and uses system Git and
+the project's own extractor and toolchain.
+
+```sh
+ferrite runtime start
+ferrite projections register /path/to/project manifest-id --authorize
+ferrite projections refresh PROJECTION_ID
+ferrite projections show PROJECTION_ID
+```
+
+Copy the stable ID from registration and open the JSON response's `url` in a
+browser. Registration without `--authorize` discovers definitions without
+granting execution. Review the project before authorizing its extractor. A
+change to a manifest or declared extractor source requires authorization again.
+
+| Command | Result |
+| --- | --- |
+| `ferrite runtime start\|status\|stop` | Start, query or stop the user runtime. |
+| `ferrite canvas` | Discover the viewer's root page. |
+| `ferrite projections register ROOT [MANIFEST] [--authorize]` | Register one manifest by upstream ID or discover all compatible manifests under the root. |
+| `ferrite projections list` | Return registered metadata. |
+| `ferrite projections get ID` | Return metadata and the last successful upstream graph. |
+| `ferrite projections status ID` | Return metadata, generation and attempt status. |
+| `ferrite projections refresh ID` | Execute an authorized extractor and publish the next successful generation. Inspect `status` and `diagnostic` in the result. |
+| `ferrite projections show ID` | Open or reuse the named viewer and return its URL. |
+| `ferrite projections remove ID` | Unregister the projection and discard its graph. |
+
+With `ferrite --mcp`, the corresponding tools are `projection_register`
+(`root`, optional `manifest`), `projection_list` (no arguments), and
+`projection_get`, `projection_status`, `projection_refresh`,
+`projection_show`, and `projection_remove` (each takes `id`). Results
+include `structuredContent.projection`. Use the CLI to grant extractor
+authorization. Disconnecting MCP leaves the runtime and browser viewer active.
+
+### Build a projection distribution
+
+Build-time requirements include Git, Rust and Node.js 26.12.1 or newer.
+From the Ferrite checkout, build the pinned upstream assets and package
+into a new directory.
+
+```sh
+git clone --branch ferrite-managed-viewer https://github.com/DaronPopov/projections.git ../projections-src
+git -C ../projections-src checkout --detach 353d233a82bb9e761317475acb39feea5afe1186
+(cd ../projections-src && npm ci && npm run tools -- build packages/host/inspector)
+cargo run --locked -p xtask -- package-projections ../projections-src target/ferrite-dist
+export PATH="$PWD/target/ferrite-dist:$PATH"
+```
+
+Node.js, the Rust toolchain, c.infer.llm, and a global Projections CLI are
+build or project dependencies only. The projection runtime currently targets
+Linux. See [architecture and limits](ARCHITECTURE.md#persistent-projections).
 
 ## Current State
 

@@ -361,7 +361,7 @@ fn which_bin(name: &str) -> Option<String> {
                 .collect()
         })
         .unwrap_or_default();
-    versioned.sort_by(|a, b| cuda_version_key(b).cmp(&cuda_version_key(a)));
+    versioned.sort_by_key(|version| std::cmp::Reverse(cuda_version_key(version)));
     fallback_dirs.extend(versioned);
     fallback_dirs.push(PathBuf::from("/opt/cuda/bin"));
 
@@ -717,7 +717,7 @@ mod tests {
             PathBuf::from("/usr/local/cuda-13"),
             PathBuf::from("/usr/local/cuda-9.0"),
         ];
-        versions.sort_by(|a, b| super::cuda_version_key(b).cmp(&super::cuda_version_key(a)));
+        versions.sort_by_key(|version| std::cmp::Reverse(super::cuda_version_key(version)));
         assert_eq!(
             versions,
             vec![

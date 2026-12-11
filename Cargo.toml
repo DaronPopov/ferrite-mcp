@@ -9,6 +9,7 @@ members = [
     "crates/shell-tui",
     "crates/shell-mcp",
     "crates/shell-bin",
+    "crates/ferrite-projections",
     "crates/xtask",
 ]
 
@@ -28,6 +29,7 @@ shell-runtime = { path = "crates/shell-runtime" }
 shell-hooks   = { path = "crates/shell-hooks" }
 shell-tui     = { path = "crates/shell-tui" }
 shell-mcp     = { path = "crates/shell-mcp" }
+ferrite-projections = { path = "crates/ferrite-projections" }
 
 thiserror  = "2"
 serde      = { version = "1", features = ["derive"] }

@@ -15,6 +15,7 @@ name = "ferrite-up"
 path = "src/ferrite_up.rs"
 
 [dependencies]
+ferrite-projections.workspace = true
 shell-core    = { workspace = true }
 shell-lexer   = { workspace = true }
 shell-parser  = { workspace = true }

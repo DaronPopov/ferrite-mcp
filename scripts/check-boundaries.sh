@@ -35,6 +35,7 @@ all_internal=(
   shell-tui
   shell-mcp
   shell-bin
+  ferrite-projections
 )
 
 # Lower crates may not depend upward.
@@ -45,6 +46,11 @@ check_no_any_deps shell-hooks shell-lexer shell-parser shell-runtime shell-tui s
 check_no_any_deps shell-runtime shell-tui shell-mcp shell-bin
 check_no_any_deps shell-tui shell-runtime shell-mcp shell-bin
 check_no_any_deps shell-mcp shell-lexer shell-parser shell-runtime shell-hooks shell-tui shell-bin
+
+check_no_any_deps ferrite-projections shell-core shell-lexer shell-parser shell-runtime shell-hooks shell-tui shell-mcp shell-bin
+for lower in shell-lexer shell-parser shell-hooks shell-runtime shell-tui; do
+  check_no_dep "$lower" ferrite-projections
+done
 
 rm -f /tmp/ferrite-boundary-hit.$$
 

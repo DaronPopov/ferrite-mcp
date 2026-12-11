@@ -2,6 +2,8 @@ use std::env;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod package;
+
 fn main() {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "check-all".to_owned());
@@ -9,9 +11,12 @@ fn main() {
         "check-all" => check_all(),
         "check-main" => check_main(),
         "check-macos" => check_macos(),
+        "package-projections" => {
+            package::run(args.collect()).map_err(|error| eprintln!("{error:#}"))
+        }
         _ => {
             eprintln!("unknown xtask command: {cmd}");
-            eprintln!("usage: cargo run -p xtask -- [check-all|check-main|check-macos]");
+            eprintln!("usage: cargo run -p xtask -- [check-all|check-main|check-macos|package-projections UPSTREAM DEST]");
             Err(())
         }
     };

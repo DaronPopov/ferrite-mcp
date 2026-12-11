@@ -1,6 +1,7 @@
 // ── Infrastructure (top-level, no subdir) ────────────────────────────────────
 pub mod edit;
 pub mod hash;
+pub mod projections;
 pub mod state;
 pub mod text;
 pub mod walk;
@@ -117,7 +118,7 @@ use crate::protocol::ToolDef;
 use serde_json::json;
 
 pub fn all_tool_definitions() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         // ── Discovery ─────────────────────────────────────────────────────────
         ToolDef {
             name: "find_lib",
@@ -2197,5 +2198,7 @@ pub fn all_tool_definitions() -> Vec<ToolDef> {
                 }
             }),
         },
-    ]
+    ];
+    tools.extend(projections::definitions());
+    tools
 }

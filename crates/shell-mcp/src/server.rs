@@ -396,7 +396,8 @@ impl McpServer {
 
         self.metrics.record_tool_call();
 
-        let decision = crate::authz::authorize(name, args);
+        let projection = tools::projections::owns(name);
+        let decision = crate::authz::authorize(name, if projection { &Value::Null } else { args });
         crate::authz::audit(&decision, name, args);
         if !decision.allowed {
             return Err(format!(
@@ -409,6 +410,13 @@ impl McpServer {
             crate::tools::git_guard::maybe_auto_checkpoint(name, args, &self.state)?;
             self.call_tool(name, args)
         })?;
+        if projection && !result.is_error {
+            let structured = serde_json::from_str::<Value>(&result.content[0].text)
+                .map_err(|e| e.to_string())?;
+            let mut response = serde_json::to_value(result).map_err(|e| e.to_string())?;
+            response["structuredContent"] = structured;
+            return Ok(response);
+        }
         let result = cap_and_filter(result, filter, max_chars);
         serde_json::to_value(&result).map_err(|e| e.to_string())
     }
@@ -672,6 +680,10 @@ impl McpServer {
 
     fn call_tool(&self, name: &str, args: &Value) -> Result<ToolResult, String> {
         match name {
+            name if tools::projections::owns(name) => {
+                let cwd = tools::state::read_cwd(&self.state);
+                tools::projections::call(name, args, &cwd)
+            }
             // Discovery
             "find_lib" => tools::discovery::find_lib(args),
             "discover" => tools::discovery::discover(args),
@@ -851,7 +863,9 @@ impl McpServer {
             .iter()
             .any(|tool| tool.name == name)
         {
-            return Err(format!("tool_define: '{name}' collides with a built-in tool"));
+            return Err(format!(
+                "tool_define: '{name}' collides with a built-in tool"
+            ));
         }
         let description = args["description"].as_str().unwrap_or("").to_owned();
         let command = args["command"]
