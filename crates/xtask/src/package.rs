@@ -1,11 +1,18 @@
 use anyhow::{ensure, Context, Result};
 use std::{env, fs, io, path::Path, process::Command};
 
-const REVISION: &str = "353d233a82bb9e761317475acb39feea5afe1186";
+const REVISION: &str = "53dbc50462ca8a62bae929ca22c6091a79541e0d";
 
 pub fn run(args: Vec<String>) -> Result<()> {
-    let [source, destination] = args.as_slice() else {
-        anyhow::bail!("Usage: cargo run -p xtask -- package-projections UPSTREAM DEST");
+    let [source, destination, options @ ..] = args.as_slice() else {
+        anyhow::bail!(
+            "Usage: cargo run -p xtask -- package-projections UPSTREAM DEST [--prepared-viewer]"
+        );
+    };
+    let prepared = match options {
+        [] => false,
+        [option] if option == "--prepared-viewer" => true,
+        _ => anyhow::bail!("Unknown package-projections option"),
     };
     ensure!(
         cfg!(target_os = "linux"),
@@ -36,9 +43,18 @@ pub fn run(args: Vec<String>) -> Result<()> {
         "Build the pinned Projections browser assets with npm ci and npm run tools -- build packages/host/inspector before packaging");
     let upstream_target = source.join("target");
     let ferrite_target = env::current_dir()?.join("target");
-    build(&source, &upstream_target, "projections-cli")?;
+    if !prepared {
+        build(&source, &upstream_target, "projections-cli")?;
+    }
     build(Path::new("."), &ferrite_target, "shell-bin")?;
     let upstream = upstream_target.join("release/projections");
+    let version = output(Command::new(&upstream).arg("--version"))?;
+    ensure!(
+        std::str::from_utf8(&version)?
+            .trim()
+            .ends_with(&format!("-dev.{}", &REVISION[..7])),
+        "Companion executable does not report the pinned source revision"
+    );
     let notices = output(Command::new(&upstream).arg("licenses"))?;
     ensure!(!notices.is_empty(), "Missing bundled license notices");
     let mut digest = blake3::Hasher::new();

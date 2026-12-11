@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +25,16 @@ struct Projection {
     #[serde(skip_serializing_if = "Option::is_none")]
     approval: Option<String>,
     generation: u64,
+    #[serde(default)]
+    attempts: u64,
+    #[serde(default)]
+    history: Vec<u64>,
+    #[serde(default)]
+    pinned: Option<u64>,
+    #[serde(default)]
+    watching: bool,
+    #[serde(default)]
+    canvas: super::canvas::Canvas,
     last_success: Option<u64>,
     status: Status,
     diagnostic: Option<String>,
@@ -52,12 +63,17 @@ impl Projection {
     }
 
     fn artifact(&self) -> String {
-        format!("{}-{}.json", self.id, self.generation)
+        self.generation_file(self.generation)
+    }
+
+    fn generation_file(&self, generation: u64) -> String {
+        format!("{}-{}.json", self.id, generation)
     }
 }
 
 pub(super) struct Registry {
     directory: PathBuf,
+    journal: super::journal::Journal,
     records: BTreeMap<String, Projection>,
     viewer: Option<children::Viewer>,
     shown: BTreeMap<String, u64>,
@@ -77,6 +93,7 @@ impl Registry {
         ensure!(records.len() <= MAX_RECORDS, "Registry exceeds capacity");
         let mut registry = Self {
             directory: directory.to_owned(),
+            journal: super::journal::Journal::new()?,
             records,
             viewer: None,
             shown: BTreeMap::new(),
@@ -87,6 +104,10 @@ impl Registry {
                 id == &record.id && id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid projection identity in registry"
             );
+            if record.history.is_empty() && record.generation > 0 {
+                record.history.push(record.generation);
+            }
+            ensure!(record.history.len() <= 4, "Invalid history length");
             if record.status == Status::Extracting {
                 record.status = Status::Stale;
                 record.diagnostic = Some("Runtime stopped during extraction".to_owned());
@@ -96,8 +117,12 @@ impl Registry {
         let kept: BTreeSet<_> = registry
             .records
             .values()
-            .filter(|record| record.generation > 0)
-            .map(Projection::artifact)
+            .flat_map(|record| {
+                record
+                    .history
+                    .iter()
+                    .map(|generation| record.generation_file(*generation))
+            })
             .collect();
         for item in fs::read_dir(directory)? {
             let item = item?;
@@ -161,11 +186,151 @@ impl Registry {
                 }
                 Ok(result)
             }
-            Operation::Refresh { id } => self.refresh(&id),
+            Operation::CanvasState { id } => {
+                self.reconcile_selection(&id)?;
+                self.canvas_state(&id)
+            }
+            Operation::CanvasEdit { id, revision, edit } => {
+                self.reconcile_selection(&id)?;
+                let mut record = self.record(&id)?.clone();
+                let graph = if record.generation > 0 {
+                    self.graph(&record, record.generation)?
+                } else {
+                    Value::Null
+                };
+                let kind = record
+                    .canvas
+                    .edit(&graph, record.generation, revision, edit)?;
+                self.update(record.clone())?;
+                self.event(kind, &id, Some(record.generation), None);
+                let mut result = self.canvas_state(&id)?;
+                if let Err(error) = self.sync_canvas(&record, &graph) {
+                    result["viewer_diagnostic"] = json!(format!("{error:#}"));
+                }
+                Ok(result)
+            }
+            Operation::Watch { .. } => unreachable!("Handled by scheduler"),
+            Operation::Activity { activity } => {
+                self.journal.activity(activity)?;
+                Ok(Value::Null)
+            }
+            Operation::Events { epoch, after } => Ok(self.journal.read(epoch.as_deref(), after)),
+            Operation::History { id } => {
+                let record = self.record(&id)?;
+                Ok(
+                    json!({"id": id, "generation": record.generation, "retained": record.history, "pinned": record.pinned}),
+                )
+            }
+            Operation::Pin { id, generation } => {
+                let mut record = self.record(&id)?.clone();
+                ensure!(
+                    generation.is_none_or(|generation| record.history.contains(&generation)),
+                    "Generation is not retained"
+                );
+                record.pinned = generation;
+                self.update(record.clone())?;
+                Ok(json!({"id": id, "pinned": record.pinned}))
+            }
+            Operation::Generation { id, generation } => {
+                let record = self.record(&id)?;
+                Ok(
+                    json!({"id": id, "generation": generation, "graph": self.graph(record, generation)?}),
+                )
+            }
+            Operation::Compare { id, from, to } => {
+                let record = self.record(&id)?;
+                let left = self.graph(record, from)?;
+                let right = self.graph(record, to)?;
+                Ok(
+                    json!({"id": id, "from": from, "to": to, "diff": super::graph::compare(&left, &right)?}),
+                )
+            }
+            Operation::Query {
+                id,
+                generation,
+                query,
+            } => {
+                let record = self.record(&id)?;
+                let generation = generation.unwrap_or(record.generation);
+                let graph = self.graph(record, generation)?;
+                Ok(
+                    json!({"id": id, "generation": generation, "result": super::graph::query(&graph, query)?}),
+                )
+            }
+            Operation::Refresh { .. } | Operation::RefreshAsync { .. } => {
+                unreachable!("Handled by scheduler")
+            }
             Operation::Show { id } => self.show(id.as_deref()),
             Operation::Remove { id } => self.remove(&id),
             Operation::Stop => unreachable!("Handled by service"),
         }
+    }
+
+    fn canvas_state(&self, id: &str) -> Result<Value> {
+        let record = self.record(id)?;
+        let graph = if record.generation > 0 {
+            self.graph(record, record.generation)?
+        } else {
+            Value::Null
+        };
+        Ok(
+            json!({"id": id, "generation": record.generation, "canvas": record.canvas.state(&graph)?}),
+        )
+    }
+
+    fn sync_canvas(&mut self, record: &Projection, graph: &Value) -> Result<()> {
+        let Some(viewer) = &mut self.viewer else {
+            return Ok(());
+        };
+        if self.shown.get(&record.id) != Some(&record.generation) {
+            return Ok(());
+        }
+        viewer.send(
+            record
+                .canvas
+                .message(&record.id, record.generation, graph)?,
+        )?;
+        Ok(())
+    }
+
+    fn reconcile_selection(&mut self, id: &str) -> Result<()> {
+        let mut record = self.record(id)?.clone();
+        if self.shown.get(id) != Some(&record.generation) {
+            return Ok(());
+        }
+        let Some(viewer) = &mut self.viewer else {
+            return Ok(());
+        };
+        if !viewer.running()? {
+            return Ok(());
+        }
+        let response = viewer.send(json!({"operation": "inspect", "viewer": id}))?;
+        if response["human"] != true || response["structural_generation"] != record.generation {
+            return Ok(());
+        }
+        let graph = self.graph(&record, record.generation)?;
+        let selection = response["selection"].as_str().map(str::to_owned);
+        if let Some(kind) =
+            record
+                .canvas
+                .select_from_viewer(&graph, record.generation, selection)?
+        {
+            self.update(record.clone())?;
+            self.event(kind, id, Some(record.generation), None);
+            self.sync_canvas(&record, &graph)?;
+        }
+        Ok(())
+    }
+
+    fn graph(&self, record: &Projection, generation: u64) -> Result<Value> {
+        ensure!(
+            record.history.contains(&generation),
+            "Generation is not retained"
+        );
+        Ok(serde_json::from_slice(&read_file(
+            &self.directory.join(record.generation_file(generation)),
+            MAX_GRAPH,
+        )?)?)
     }
 
     fn register(&mut self, root: &Path, selection: Option<&str>, authorize: bool) -> Result<Value> {
@@ -237,10 +402,23 @@ impl Registry {
                 manifest,
                 approval,
                 generation: previous.as_ref().map_or(0, |old| old.generation),
-                last_success: previous.as_ref().and_then(|old| old.last_success),
-                status: previous
+                attempts: previous.as_ref().map_or(0, |old| old.attempts),
+                watching: previous.as_ref().is_some_and(|old| old.watching),
+                canvas: previous
                     .as_ref()
-                    .map_or(Status::Registered, |old| old.status),
+                    .map_or_else(Default::default, |old| old.canvas.clone()),
+                pinned: previous.as_ref().and_then(|old| old.pinned),
+                history: previous
+                    .as_ref()
+                    .map_or_else(Vec::new, |old| old.history.clone()),
+                last_success: previous.as_ref().and_then(|old| old.last_success),
+                status: previous.as_ref().map_or(Status::Registered, |old| {
+                    if old.status == Status::Extracting && authorize {
+                        Status::Stale
+                    } else {
+                        old.status
+                    }
+                }),
                 diagnostic: previous.and_then(|old| old.diagnostic),
             };
             registered.push(record.info());
@@ -248,55 +426,198 @@ impl Registry {
         }
         ensure!(records.len() <= MAX_RECORDS, "Projection registry is full");
         self.commit(records)?;
+        for record in &registered {
+            if let Some(id) = record["id"].as_str() {
+                self.event(
+                    super::journal::Kind::ProjectionRegistered,
+                    id,
+                    record["generation"].as_u64(),
+                    None,
+                );
+            }
+        }
         Ok(json!(registered))
     }
 
-    fn refresh(&mut self, id: &str) -> Result<Value> {
+    pub(super) fn begin(&mut self, id: &str) -> Result<Option<Extraction>> {
         let mut record = self.record(id)?.clone();
         let approval = record.approval.clone().context(
             "Authorize this extractor with ferrite projections register ROOT MANIFEST --authorize",
         )?;
-        if fingerprint(&record.root, &record.manifest_path)? != approval {
+        if fingerprint(&record.root, &record.manifest_path)
+            .ok()
+            .as_deref()
+            != Some(&approval)
+        {
             record.status = Status::Stale;
+            record.approval = None;
+            record.diagnostic =
+                Some("Extractor definition or declared source changed; authorize again".into());
+            self.update(record)?;
+            return Ok(None);
+        }
+        record.status = Status::Extracting;
+        record.attempts = record
+            .attempts
+            .checked_add(1)
+            .context("Attempt counter exhausted")?;
+        record.diagnostic = None;
+        self.update(record.clone())?;
+        self.event(
+            super::journal::Kind::ExtractionStarted,
+            id,
+            Some(record.generation),
+            Some(record.attempts),
+        );
+        Ok(Some(Extraction {
+            record,
+            directory: self.directory.clone(),
+            approval,
+        }))
+    }
+
+    pub(super) fn watch_specs(
+        &self,
+        change: Option<(&str, bool)>,
+    ) -> Result<Vec<super::watcher::Spec>> {
+        self.records
+            .values()
+            .filter(|record| {
+                change
+                    .filter(|(id, _)| *id == record.id)
+                    .map_or(record.watching, |(_, on)| on)
+            })
+            .map(|record| {
+                super::watcher::Spec::new(
+                    &record.id,
+                    &record.root,
+                    &record.manifest_path,
+                    &record.manifest,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn set_watch(&mut self, id: &str, enabled: bool) -> Result<Value> {
+        let mut record = self.record(id)?.clone();
+        record.watching = enabled;
+        self.update(record.clone())?;
+        Ok(record.info())
+    }
+
+    pub(super) fn invalidate(
+        &mut self,
+        id: &str,
+        approval_changed: bool,
+        overflow: bool,
+    ) -> Result<bool> {
+        let mut record = self.record(id)?.clone();
+        let kind = super::journal::Kind::ProjectionInvalidated;
+        if record.status != Status::Stale
+            || approval_changed && record.approval.is_some()
+            || overflow
+        {
+            record.status = Status::Stale;
+            if approval_changed {
+                record.approval = None;
+                record.diagnostic =
+                    Some("Extractor definition or declared source changed; authorize again".into());
+            } else if overflow {
+                record.diagnostic = Some(
+                    "Filesystem watch coverage lost; verify inputs and re-enable the watch".into(),
+                );
+            }
+            self.update(record.clone())?;
+            self.event(kind, id, Some(record.generation), Some(record.attempts));
+        }
+        Ok(record.approval.is_some() && !overflow)
+    }
+
+    pub(super) fn event(
+        &mut self,
+        kind: super::journal::Kind,
+        id: &str,
+        generation: Option<u64>,
+        attempt: Option<u64>,
+    ) {
+        self.journal.push(kind, id, generation, attempt);
+    }
+
+    pub(super) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(super) fn info(&self, id: &str) -> Result<Value> {
+        Ok(self.record(id)?.info())
+    }
+
+    pub(super) fn finish(&mut self, job: &Extraction, result: Result<Vec<u8>>) -> Result<Value> {
+        let mut record = self.record(&job.record.id)?.clone();
+        let id = job.record.id.as_str();
+        ensure!(
+            record.attempts == job.record.attempts && record.status == Status::Extracting,
+            "Extraction superseded before publication"
+        );
+        if record.approval.as_deref() != Some(&job.approval)
+            || fingerprint(&record.root, &record.manifest_path)
+                .ok()
+                .as_deref()
+                != Some(&job.approval)
+        {
+            record.status = Status::Stale;
+            record.approval = None;
             record.diagnostic =
                 Some("Extractor definition or declared source changed; authorize again".into());
             self.update(record.clone())?;
             return Ok(record.info());
         }
-        let executable = children::bundled()?;
         let prior = (record.generation > 0).then(|| record.artifact());
-        record.status = Status::Extracting;
-        record.diagnostic = None;
-        self.update(record.clone())?;
-        let result = (|| -> Result<Vec<u8>> {
-            let graph =
-                children::extract(&executable, &self.directory, &record.root, &record.manifest)?;
-            ensure!(
-                fingerprint(&record.root, &record.manifest_path)? == approval,
-                "Extractor definition changed during execution"
-            );
-            let value: Value = serde_json::from_slice(&graph)?;
-            ensure!(
-                value["format"] == "projections.extraction"
-                    && value["version"] == 0
-                    && value["projection"]["id"] == record.manifest["id"]
-                    && value["extraction"]["entities"].is_array(),
-                "Upstream returned an unexpected document"
-            );
-            Ok(graph)
-        })();
         match result {
             Ok(graph) => {
+                record.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
+                record.status = Status::Ready;
+                if let Some(prior) = &prior {
+                    let old = read_file(&self.directory.join(prior), MAX_GRAPH)?;
+                    if payload(&old)? == payload(&graph)? {
+                        self.update(record.clone())?;
+                        self.event(
+                            super::journal::Kind::ExtractionCompleted,
+                            id,
+                            Some(record.generation),
+                            Some(record.attempts),
+                        );
+                        return Ok(record.info());
+                    }
+                }
                 record.generation = record
                     .generation
                     .checked_add(1)
                     .context("Generation exhausted")?;
-                record.last_success = Some(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs());
-                record.status = Status::Ready;
                 publish(&self.directory.join(record.artifact()), &graph)?;
+                record.history.push(record.generation);
+                let evicted = (record.history.len() > 4).then(|| {
+                    let index = record
+                        .history
+                        .iter()
+                        .position(|generation| Some(*generation) != record.pinned)
+                        .expect("At most one generation is pinned");
+                    record.history.remove(index)
+                });
                 self.update(record.clone())?;
-                if let Some(old) = prior {
-                    let _ = fs::remove_file(self.directory.join(old));
+                self.event(
+                    super::journal::Kind::ExtractionCompleted,
+                    id,
+                    Some(record.generation),
+                    Some(record.attempts),
+                );
+                self.event(
+                    super::journal::Kind::GenerationPublished,
+                    id,
+                    Some(record.generation),
+                    Some(record.attempts),
+                );
+                if let Some(old) = evicted {
+                    let _ = fs::remove_file(self.directory.join(record.generation_file(old)));
                 }
                 if self.shown.contains_key(id) {
                     if let Err(error) = self.show(Some(id)) {
@@ -307,6 +628,19 @@ impl Registry {
                                 .collect(),
                         );
                         self.update(record.clone())?;
+                        self.event(
+                            super::journal::Kind::ViewerSynchronizationFailed,
+                            id,
+                            Some(record.generation),
+                            Some(record.attempts),
+                        );
+                    } else {
+                        self.event(
+                            super::journal::Kind::ViewerSynchronized,
+                            id,
+                            Some(record.generation),
+                            Some(record.attempts),
+                        );
                     }
                 }
             }
@@ -314,12 +648,21 @@ impl Registry {
                 record.status = Status::Failed;
                 record.diagnostic = Some(format!("{error:#}").chars().take(2048).collect());
                 self.update(record.clone())?;
+                self.event(
+                    super::journal::Kind::ExtractionFailed,
+                    id,
+                    Some(record.generation),
+                    Some(record.attempts),
+                );
             }
         }
         Ok(record.info())
     }
 
     fn show(&mut self, id: Option<&str>) -> Result<Value> {
+        if let Some(id) = id {
+            self.reconcile_selection(id)?;
+        }
         let record = id.map(|id| self.record(id).cloned()).transpose()?;
         if let Some(record) = &record {
             ensure!(
@@ -340,6 +683,7 @@ impl Registry {
             )?);
         }
         let viewer = self.viewer.as_mut().context("Viewer unavailable")?;
+        let url = viewer.url.clone();
         if let Some(record) = record {
             if self.shown.get(&record.id) != Some(&record.generation) {
                 let document = self.directory.join(record.artifact());
@@ -347,12 +691,14 @@ impl Registry {
                     json!({"operation": "show", "viewer": record.id, "document": document}),
                 )?;
                 self.shown.insert(record.id.clone(), record.generation);
+                let graph = self.graph(&record, record.generation)?;
+                self.sync_canvas(&record, &graph)?;
             }
             let mut result = record.info();
-            result["url"] = json!(format!("{}?viewer={}", viewer.url, record.id));
+            result["url"] = json!(format!("{}?viewer={}", url, record.id));
             return Ok(result);
         }
-        Ok(json!({"url": viewer.url, "viewer": "default"}))
+        Ok(json!({"url": url, "viewer": "default"}))
     }
 
     fn remove(&mut self, id: &str) -> Result<Value> {
@@ -371,15 +717,59 @@ impl Registry {
                 }
             }
         }
-        if record.generation > 0 {
-            let _ = fs::remove_file(self.directory.join(record.artifact()));
+        for generation in &record.history {
+            let _ = fs::remove_file(self.directory.join(record.generation_file(*generation)));
         }
+        self.event(
+            super::journal::Kind::ProjectionRemoved,
+            id,
+            Some(record.generation),
+            None,
+        );
         Ok(json!({"id": id, "removed": true}))
     }
 
     pub fn shutdown(&mut self) {
         self.viewer.take();
     }
+}
+
+pub(super) struct Extraction {
+    record: Projection,
+    directory: PathBuf,
+    approval: String,
+}
+
+impl Extraction {
+    pub fn run(&self, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        let executable = children::bundled()?;
+        ensure!(!cancel.load(Ordering::Acquire), "Extraction cancelled");
+        ensure!(
+            fingerprint(&self.record.root, &self.record.manifest_path)? == self.approval,
+            "Extractor authorization changed while queued"
+        );
+        let graph = children::extract(
+            &executable,
+            &self.directory,
+            &self.record.root,
+            &self.record.manifest,
+            cancel,
+        )?;
+        let value: Value = serde_json::from_slice(&graph)?;
+        ensure!(
+            value["format"] == "projections.extraction"
+                && value["version"] == 0
+                && value["projection"]["id"] == self.record.manifest["id"]
+                && value["extraction"]["entities"].is_array(),
+            "Upstream returned an unexpected document"
+        );
+        Ok(graph)
+    }
+}
+
+fn payload(bytes: &[u8]) -> Result<[u8; 32]> {
+    let value: Value = serde_json::from_slice(bytes)?;
+    Ok(*blake3::hash(&serde_json::to_vec(&value["extraction"])?).as_bytes())
 }
 
 fn artifact_name(name: &str) -> bool {

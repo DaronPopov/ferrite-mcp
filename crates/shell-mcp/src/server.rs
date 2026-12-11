@@ -394,7 +394,7 @@ impl McpServer {
             .map(|v| v as usize)
             .unwrap_or(DEFAULT_MAX_CHARS);
 
-        self.metrics.record_tool_call();
+        let call = self.metrics.record_tool_call();
 
         let projection = tools::projections::owns(name);
         let decision = crate::authz::authorize(name, if projection { &Value::Null } else { args });
@@ -406,10 +406,27 @@ impl McpServer {
             ));
         }
 
+        let started = Instant::now();
+        let observe = |outcome| {
+            ferrite_projections::observe(ferrite_projections::Activity {
+                tool: name.to_owned(),
+                operation_id: format!("{}-{call}", std::process::id()),
+                projection: projection
+                    .then(|| args["id"].as_str().map(str::to_owned))
+                    .flatten(),
+                outcome,
+                duration_micros: outcome
+                    .map(|_| started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64),
+                dropped: 0,
+            })
+        };
+        observe(None);
         let result = self.scheduler.run(&policy, || {
             crate::tools::git_guard::maybe_auto_checkpoint(name, args, &self.state)?;
             self.call_tool(name, args)
-        })?;
+        });
+        observe(Some(result.as_ref().is_ok_and(|result| !result.is_error)));
+        let result = result?;
         if projection && !result.is_error {
             let structured = serde_json::from_str::<Value>(&result.content[0].text)
                 .map_err(|e| e.to_string())?;

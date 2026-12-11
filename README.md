@@ -52,6 +52,28 @@ With `ferrite --mcp`, the corresponding tools are `projection_register`
 include `structuredContent.projection`. Use the CLI to grant extractor
 authorization. Disconnecting MCP leaves the runtime and browser viewer active.
 
+### Reactive updates and shared canvas
+
+`ferrite projections watch ID` enables project-local dependency watching.
+Use `unwatch` to disable it, and `refresh-async` to queue a manual attempt.
+`history ID`, `generation ID GENERATION`, `pin ID GENERATION`, and
+`compare ID FROM TO` inspect retained generations. For example:
+
+```sh
+ferrite projections query PROJECTION_ID '{"action":"outgoing","entity":"stable-entity-id"}'
+ferrite projections events
+ferrite projections canvas-state PROJECTION_ID
+ferrite projections canvas-edit PROJECTION_ID 0 '{"action":"select","entities":["stable-entity-id"]}'
+```
+
+Pass the returned epoch and sequence to `events EPOCH AFTER` to continue
+reading. Use the current canvas revision when editing. The corresponding
+MCP tools are `projection_watch`, `projection_history`,
+`projection_generation`, `projection_compare`, `projection_query`,
+`projection_events`, `projection_canvas_state` and
+`projection_canvas_edit`. The existing refresh tool accepts `wait: false`.
+A graph whose normalized payload is unchanged keeps its structural generation.
+
 ### Build a projection distribution
 
 Build-time requirements include Git, Rust and Node.js 26.12.1 or newer.
@@ -60,11 +82,14 @@ into a new directory.
 
 ```sh
 git clone --branch ferrite-managed-viewer https://github.com/DaronPopov/projections.git ../projections-src
-git -C ../projections-src checkout --detach 353d233a82bb9e761317475acb39feea5afe1186
+git -C ../projections-src checkout --detach 53dbc50462ca8a62bae929ca22c6091a79541e0d
 (cd ../projections-src && npm ci && npm run tools -- build packages/host/inspector)
 cargo run --locked -p xtask -- package-projections ../projections-src target/ferrite-dist
 export PATH="$PWD/target/ferrite-dist:$PATH"
 ```
+
+To package a companion already built from that clean checkout, pass
+`--prepared-viewer` to xtask. The package checks the reported revision.
 
 Node.js, the Rust toolchain, c.infer.llm, and a global Projections CLI are
 build or project dependencies only. The projection runtime currently targets

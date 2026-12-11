@@ -4,6 +4,7 @@ use std::{
     os::unix::{fs::OpenOptionsExt, io::AsRawFd, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -82,14 +83,27 @@ impl Viewer {
         Ok(self.child.try_wait()?.is_none())
     }
 
-    pub fn send(&mut self, message: Value) -> Result<()> {
+    pub fn send(&mut self, message: Value) -> Result<Value> {
         let input = self.input.as_mut().context("Viewer has stopped")?;
         let mut bytes = serde_json::to_vec(&message)?;
         bytes.push(b'\n');
-        ensure!(bytes.len() <= 4096, "Viewer request is too large");
+        ensure!(bytes.len() <= 16384, "Viewer request is too large");
         let deadline = Instant::now() + Duration::from_secs(4);
-        ready(input.as_raw_fd(), libc::POLLOUT, deadline)?;
-        input.write_all(&bytes)?;
+        let fd = input.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        let mut offset = 0;
+        while offset < bytes.len() {
+            ready(fd, libc::POLLOUT, deadline)?;
+            match input.write(&bytes[offset..]) {
+                Ok(0) => bail!("Viewer control pipe closed"),
+                Ok(n) => offset += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         let response = self.read()?;
         ensure!(
             response["ok"] == true,
@@ -98,7 +112,7 @@ impl Viewer {
                 .as_str()
                 .unwrap_or("Viewer refused document")
         );
-        Ok(())
+        Ok(response)
     }
 
     fn read(&mut self) -> Result<Value> {
@@ -155,6 +169,7 @@ pub(super) fn extract(
     directory: &Path,
     root: &Path,
     definition: &Value,
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>> {
     let scratch = tempfile::Builder::new()
         .prefix("extract-")
@@ -174,11 +189,20 @@ pub(super) fn extract(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    let authority = guard
+    let mut authority = guard
         .stdin
         .take()
-        .context("Missing extraction authority pipe")?;
-    let status = guard.wait()?;
+        .context("Missing extraction authority pipe")
+        .map(Some)?;
+    let status = loop {
+        if let Some(status) = guard.try_wait()? {
+            break status;
+        }
+        if cancel.load(Ordering::Acquire) {
+            authority.take();
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
     drop(authority);
     if !status.success() {
         let bytes = read_file(&diagnostics, MAX_GRAPH).unwrap_or_default();

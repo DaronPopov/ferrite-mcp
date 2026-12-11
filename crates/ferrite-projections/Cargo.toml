@@ -12,6 +12,7 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 blake3 = { version = "1", features = ["pure"] }
+globset = "0.4"
 fs2 = "0.4"
 libc.workspace = true
 tempfile = "3"

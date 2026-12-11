@@ -82,59 +82,84 @@ upward dependencies.
 
 ## Persistent projections
 
-`ferrite-projections` owns discovery, the local protocol, the durable registry
-and Linux child supervision. `shell-bin` dispatches commands and hosts the
-detached runtime entry point. `shell-mcp` uses the same client API, passes
-native tools through the existing authorization and scheduler, and owns
-stdio message framing. None of the shell parser or execution crates depend on
-projection state.
+`ferrite-projections` owns local discovery, the Linux request loop, extraction
+scheduling, inotify subscriptions, the event journal, retained graph artifacts,
+shared canvas state and the managed viewer. `shell-bin` hosts the service and
+client entry points. `shell-mcp` reuses the client and its existing authorization
+and framing. There is one registry writer.
 
-The installation bundles GH.io Projections v0.4.0 from the
-[`ferrite-managed-viewer` fork revision](https://github.com/DaronPopov/projections/commit/353d233a82bb9e761317475acb39feea5afe1186)
-based on upstream `b51f670997b375db50d1e1253d02aa03e5f72b9f`. The xtask verifies
-the checkout revision and writes the companion's BLAKE3 digest and upstream
-license notices. Ferrite verifies the companion's bytes before launching it.
-The companion links the original validation and renderer code and embeds the
-Inspector assets. Its browser surface binds to IPv4 loopback. Browser URLs
-carry a viewer read capability, and privileged operations travel through
-inherited pipes. Browser reports require the viewer origin. Rendering retains
-the upstream opaque-origin iframe. Ferrite treats viewer URLs as local access
-links and does not persist them.
+The distribution bundles the [managed Projections fork](https://github.com/DaronPopov/projections/commit/53dbc50462ca8a62bae929ca22c6091a79541e0d)
+at `53dbc50462ca8a62bae929ca22c6091a79541e0d`. The package records its
+revision, checksum and upstream notices. The executable version is checked
+during packaging. Browser access binds to IPv4 loopback. The browser URL
+carries the read and scoped reporting capability. The parent controls
+publication, focus and shutdown over inherited pipes. The upstream
+opaque-origin renderer iframe remains in use.
 
-The state namespace defaults to `$XDG_STATE_HOME/ferrite/projections` or
+### Admission and extraction
+
+The namespace defaults to `$XDG_STATE_HOME/ferrite/projections` or
 `$HOME/.local/state/ferrite/projections`. An absolute
-`FERRITE_PROJECTION_STATE` selects another namespace. Its directory is
-owner-only and the Unix socket is mode 0600. A kernel file lock elects the
-runtime and protects endpoint recovery. The default namespace must fit the
-Linux Unix-socket pathname limit. Protocol version 1 uses one bounded JSON
-request and response per connection. A runtime has one active request and a
-bounded kernel admission queue. Refresh requests serialize. Extraction
-work is limited to 35 seconds plus child cleanup; a stop waits behind active
-work. The guardian uses an inherited liveness pipe and a Linux subreaper to
-drain its descendants after parent loss. Its authority lock prevents recovery
-from removing an active worker's scratch directory.
+`FERRITE_PROJECTION_STATE` selects another namespace. The private directory,
+mode-0600 Unix socket and kernel ownership lock retain the PASS 01 contract.
+Protocol version 1 uses one bounded JSON request and response per connection.
+The listener and extraction completion pipe wake the owner with Linux
+`poll`. Request reads and response writes each have a 100 ms deadline after
+admission. The owner serves lightweight operations while one worker supervises
+the active extractor. Up to eight extraction requests can wait. Manual
+refresh retains its completion response, and async refresh returns at
+admission. The owner consumes worker completions before deciding whether to
+publish. Stop cancels extraction through the existing liveness pipe and waits
+for the guardian to drain its descendants.
 
-Identity is derived from the canonical project root and upstream manifest ID.
-The registry persists definition metadata, approval fingerprint, last attempt
-state, last success time and a generation pointer. A graph is an upstream
-extraction document capped at 4 MiB. Ferrite writes and syncs the graph before
-atomically replacing the registry pointer. Failure preserves the last success.
-Restart marks abandoned attempts stale and reclaims unreferenced generation
-files. Current limits are 24 projections and 256 KiB of registry metadata.
-The viewer opens named projections on demand after restart. Its loopback
-address can change when the service restarts.
+Inotify uses upstream's separator-sensitive glob semantics for project-local
+`relevance` and also observes the manifest and declared extractor sources.
+The watcher walks directories during setup and when a subtree first appears,
+with caps of 4,096 directories and 100,000 scanned entries per setup walk.
+A 100 ms debounce is capped at 500 ms from the first unprocessed event.
+The queue admits at most one automatic follow-up per projection. Invalidation
+marks the active attempt stale, and completion cannot publish a result after
+that transition. Changed approval inputs revoke authorization and retain the
+last successful graph. Coverage loss marks affected graphs stale and suspends
+automatic execution until a watch is re-enabled. Parent-relative relevance
+patterns require manual refresh. Watch configuration is persisted.
 
-Registration supports JSON file extractors with the built-in graph renderer in
-`.github/projections` and `.projections`. Authorization fingerprints the
-manifest and its declared source files. Before execution Ferrite checks the
-definition resolved by upstream against the approved definition. This is
-authorization for trusted project code, including its dependencies and
-repository configuration. It does not sandbox trusted extractors or isolate
-them from the owning user's filesystem or network. Ferrite passes a fixed
-PATH, HOME and per-run cache paths to the companion. It stores no model or
-MCP session data. Filesystem invalidation and non-Linux qualification are
-outside this pass.
+### Generations and observation
 
-The [implementation qualification](docs/qualification/pass01-results.md)
-records the installed product evidence. The [baseline source audit](docs/qualification/pass01-projections.md)
-records the initial integration decision and compatibility measurements.
+The attempt counter advances separately from structural generation. The
+worker consumes the existing upstream definition check and extraction
+validator. Ferrite compares BLAKE3 digests of the normalized extraction
+payload before assigning a structural generation. Publication syncs the full
+validated upstream document before committing the registry pointer.
+Identical payloads update attempt metadata without rewriting the graph or
+reopening the viewer. Four structural generations per projection include at
+most one pinned generation. With at most 24 projections of up to 4 MiB
+each, retained graph bytes cannot exceed 384 MiB, plus an active publication
+and worker scratch. History, bounded diffs and generation-specific queries use
+upstream stable entity and relationship IDs.
+
+The runtime journal retains 256 events under a fresh random epoch on restart.
+Sequence numbers order events within the epoch. Clients page up to 64
+events and must retrieve a fresh snapshot on a gap. The journal observes
+registry transitions. MCP execution metadata uses nonblocking best-effort
+admission and contains a local operation ID, tool name, result, duration,
+optional projection ID and a dropped counter. It does not include raw
+tool arguments or results.
+
+### Shared canvas
+
+Canvas revisions are independent from structural generations. A revision
+check guards edits to focus, selections and eight short annotations per
+projection. Author labels are descriptive. A removed graph target makes an
+annotation unresolved. Canvas changes use the existing viewer long poll and
+selection controller, so they do not rerun the extractor, rewrite a graph
+file or reopen a document. Ferrite samples browser-originated selection via
+the parent pipe when a client reads or edits the canvas. A user can then open
+the same named graph from a new MCP connection. Structural changes still open
+a fresh upstream document and can recreate the iframe. Browser-authored
+annotation edits and a visible activity feed remain outstanding.
+
+See the [PASS 02 qualification](docs/qualification/pass02-results.md) for
+observed behavior and open acceptance gates. The
+[PASS 01 qualification](docs/qualification/pass01-results.md) records the
+previous installed baseline.

@@ -46,6 +46,14 @@ if value == 'fail':
     raise SystemExit('intentional extraction failure')
 if value == 'slow':
     time.sleep(0.5)
+if value == 'slow-long':
+    (root / 'active.marker').touch()
+    time.sleep(2.5)
+if value.startswith('graph:'):
+    entity = value.removeprefix('graph:')
+    result(entities={entity: {'kind': 'fixture', 'label': entity}, 'anchor': {'kind': 'fixture', 'label': 'anchor'}},
+           relationships=[{'id': 'edge', 'kind': 'links', 'from': 'anchor', 'to': entity}])
+    raise SystemExit
 if value == 'crash':
     (root / 'owned.pid').write_text(str(os.getpid()))
     time.sleep(30)
@@ -138,7 +146,9 @@ try {
   const first = await client()
   const listed = await first.rpc('tools/list')
   assert(listed.tools.some(tool => tool.name === 'tool_define'))
-  assert.equal(listed.tools.filter(tool => tool.name.startsWith('projection_')).length, 7)
+  for (const name of ['register', 'list', 'get', 'refresh', 'show', 'status', 'remove']) {
+    assert(listed.tools.some(tool => tool.name === `projection_${name}`))
+  }
   const [{id}] = await first.tool('register', {root: a.root, manifest: 'fixture'})
   assert.match(await first.tool('refresh', {id}, true), /authorize/i)
   await projections('register', a.root, 'fixture', '--authorize')
@@ -219,8 +229,8 @@ try {
   writeFileSync(a.file, 'slow')
   const concurrent = performance.now()
   const results = await Promise.all([projections('refresh', id), projections('refresh', id)])
-  assert.deepEqual(results.map(result => result.generation).sort(), [3, 4])
-  report('Q07', {requests: 2, generations: [3, 4], wall_ms: performance.now() - concurrent})
+  assert.deepEqual(results.map(result => result.generation).sort(), [3, 3])
+  report('Q07', {requests: 2, generations: [3, 3], wall_ms: performance.now() - concurrent})
 
   const response = await page.request.post(new URL('control/stop', shown.url).href, {timeout: 3000})
   assert.equal(response.status(), 403)
@@ -269,9 +279,9 @@ try {
   const restarted = await run('runtime', 'start')
   report('resources', {cold_cli_ms: performance.now() - coldAgain})
   assert.notEqual(restarted.pid, procId)
-  assert.equal((await projections('get', id)).generation, 4)
+  assert.equal((await projections('get', id)).generation, 3)
   assert.equal((await projections('get', other)).generation, 1)
-  report('Q08', {recovered: [id, other], generations: [4, 1]})
+  report('Q08', {recovered: [id, other], generations: [3, 1]})
 
   writeFileSync(a.file, 'crash')
   const aborted = projections('refresh', id).then(() => null, error => error)
@@ -287,8 +297,8 @@ try {
   await until(() => !live(owned))
   const stale = await projections('get', id)
   assert.equal(stale.status, 'stale')
-  assert.equal(stale.generation, 4)
-  report('Q09', {owned_extractor_drained: true, startup_and_cleanup_ms: performance.now() - recovery, retained_generation: 4})
+  assert.equal(stale.generation, 3)
+  report('Q09', {owned_extractor_drained: true, startup_and_cleanup_ms: performance.now() - recovery, retained_generation: 3})
   assert.equal((await projections('remove', other)).removed, true)
   assert.equal((await projections('list')).length, 1)
   await run('runtime', 'stop')
@@ -298,6 +308,236 @@ try {
   await startupClient.close()
   assert.equal((await run('runtime', 'status')).running, true)
   report('Q15', {framed_messages: recordedMcp.length, mcp_started_runtime: true, projection_failures_included: true})
+  const reactive = fixture('reactive')
+  writeFileSync(reactive.file, 'graph:alpha')
+  const [{id: watched}] = await projections('register', reactive.root, 'fixture', '--authorize')
+  await projections('refresh', watched)
+  await projections('watch', watched)
+  const snapshot = async () => projections('status', watched)
+  async function waitForState(predicate, ms = 6500) {
+    const end = performance.now() + ms
+    for (;;) {
+      const state = await snapshot()
+      if (predicate(state)) return state
+      assert(performance.now() < end, JSON.stringify(state))
+      await delay(15)
+    }
+  }
+  const query = spec => projections('query', watched, JSON.stringify(spec))
+  assert.equal((await query({action: 'entity', entity: 'alpha'})).result.items[0].id, 'alpha')
+  assert.equal((await query({action: 'outgoing', entity: 'anchor'})).result.items[0].to, 'alpha')
+  assert.equal((await query({action: 'incoming', entity: 'alpha'})).result.items[0].from, 'anchor')
+  assert.deepEqual((await query({action: 'path', from: 'anchor', to: 'alpha', depth: 2})).result.path, ['anchor', 'alpha'])
+  assert.equal((await query({action: 'neighborhood', entity: 'alpha', depth: 1})).result.items.length, 2)
+  report('R11', {entity: 'alpha', edge: 'anchor → alpha', neighborhood: 2})
+  const warmStatus = []
+  for (let index = 0; index < 105; index++) {
+    const start = performance.now()
+    await run('runtime', 'status')
+    if (index >= 5) warmStatus.push(performance.now() - start)
+  }
+  warmStatus.sort((left, right) => left - right)
+  report('P01', {samples: warmStatus.length, median_ms: warmStatus[49], p95_ms: warmStatus[94], max_ms: warmStatus[99]})
+  const beforeUnrelated = await snapshot()
+  writeFileSync(join(reactive.root, 'unrelated.txt'), 'ignore')
+  await delay(450)
+  assert.equal((await snapshot()).attempts, beforeUnrelated.attempts)
+  report('R04', {attempts: beforeUnrelated.attempts})
+
+  const viewer = await projections('show', watched)
+  browser = await chromium.launch({executablePath: process.env.CHROME, headless: true, timeout: 15000})
+  const reactivePage = await browser.newPage()
+  await reactivePage.goto(viewer.url, {timeout: 12000})
+  const visible = id => reactivePage.frameLocator('iframe[sandbox="allow-scripts"]').first().locator(`[data-entity-id="${id}"]`)
+  await visible('alpha').waitFor({state: 'visible', timeout: 12000})
+
+  writeFileSync(reactive.file, 'slow-long')
+  await until(() => existsSync(join(reactive.root, 'active.marker')))
+  const slow = await snapshot()
+  assert.equal(slow.status, 'extracting')
+  const samples = []
+  for (let index = 0; index < 100; index++) {
+    const t = performance.now()
+    assert.equal((await query({action: 'entity', entity: 'alpha'})).generation, 1)
+    samples.push(performance.now() - t)
+  }
+  const annotation = await projections('canvas-edit', watched, '0', JSON.stringify({
+    action: 'annotate', entity: 'alpha', author: 'qualification', kind: 'proposed_optimization', text: 'Review alpha.',
+  }))
+  assert.equal(annotation.canvas.revision, 1)
+  assert.equal((await snapshot()).status, 'extracting')
+  samples.sort((a, b) => a - b)
+  report('R02', {samples: samples.length, median_ms: samples[49], p95_ms: samples[94], max_ms: samples[99], canvas_revision: 1})
+  await reactivePage.getByLabel('Canvas annotations').getByText('qualification: Review alpha.').waitFor({state: 'visible', timeout: 5000})
+  const canvasClient = await client()
+  const canvasBefore = await canvasClient.tool('canvas_state', {id: watched})
+  const attemptsBefore = (await snapshot()).attempts
+  const beforeFocus = performance.now()
+  const focused = await canvasClient.tool('canvas_edit', {id: watched, revision: canvasBefore.canvas.revision,
+    edit: {action: 'select', entities: ['anchor'], focus: 'anchor'}})
+  const selection = reactivePage.frameLocator('iframe[sandbox="allow-scripts"]').first()
+  await selection.locator('[data-entity-id="anchor"].selected').waitFor({state: 'visible', timeout: 7000})
+  const focusMs = performance.now() - beforeFocus
+  const settledReport = reactivePage.waitForResponse(response => {
+    if (!new URL(response.url()).pathname.endsWith('/view/report') || response.status() !== 200) return false
+    const data = response.request().postDataJSON()
+    return data?.selection === 'anchor' && data?.generation >= 0
+  }, {timeout: 5000})
+  const updated = await canvasClient.tool('canvas_edit', {id: watched, revision: focused.canvas.revision,
+    edit: {action: 'annotate', annotation: 1, entity: 'alpha', author: 'qualification', kind: 'proposed_optimization', text: 'Reviewed alpha.'}})
+  await reactivePage.getByLabel('Canvas annotations').getByText('qualification: Reviewed alpha.').waitFor({state: 'visible', timeout: 5000})
+  assert.equal((await snapshot()).attempts, attemptsBefore)
+  report('R13', {annotation_visible: true, focus_round_trip_ms: focusMs, revision: updated.canvas.revision})
+  await settledReport
+  const userReports = []
+  reactivePage.on('request', request => {
+    if (!new URL(request.url()).pathname.endsWith('/view/report')) return
+    const data = request.postDataJSON()
+    userReports.push({selection: data?.selection, generation: data?.generation})
+  })
+  const selectionStarted = performance.now()
+  await visible('alpha').press('Enter', {timeout: 7000})
+  await selection.locator('[data-entity-id="alpha"].selected').waitFor({state: 'visible', timeout: 5000})
+  let selected
+  const selectionDeadline = performance.now() + 3000
+  do {
+    selected = await canvasClient.tool('canvas_state', {id: watched})
+    if (selected.canvas.focus === 'alpha') break
+    await delay(25)
+  } while (performance.now() < selectionDeadline)
+  assert.equal(selected.canvas.focus, 'alpha', JSON.stringify(userReports))
+  report('R12', {entity: selected.canvas.focus, canvas_revision: selected.canvas.revision, propagation_ms: performance.now() - selectionStarted})
+  const rejected = await canvasClient.tool('canvas_edit', {id: watched, revision: updated.canvas.revision,
+    edit: {action: 'select', entities: [], focus: null}}, true)
+  assert.match(rejected, /revision conflict/)
+  await canvasClient.close()
+  const reconnect = await client()
+  assert.deepEqual(await reconnect.tool('canvas_state', {id: watched}), selected)
+  await reconnect.close()
+  report('R14', {canvas_revision: selected.canvas.revision, generation: selected.generation})
+  const rejoined = await browser.newPage()
+  await rejoined.goto(viewer.url, {timeout: 12000})
+  await rejoined.getByLabel('Canvas annotations').getByText('qualification: Reviewed alpha.').waitFor({state: 'visible', timeout: 12000})
+  await rejoined.close()
+  report('R17', {same_named_url: true, recovered_annotation: true})
+
+
+  // If the slow attempt finished while the browser was opening, start another controlled active mutation.
+  const current = await snapshot()
+  if (current.status !== 'extracting') {
+    rmSync(join(reactive.root, 'active.marker'))
+    writeFileSync(reactive.file, 'slow-long')
+    await until(() => existsSync(join(reactive.root, 'active.marker')))
+  }
+  const activeRecord = await snapshot()
+  const mutations = performance.now()
+  for (let index = 0; index < 100; index++) writeFileSync(reactive.file, `graph:burst${index}`)
+  const final = await waitForState(state => state.status === 'ready' && state.generation > activeRecord.generation)
+  await visible('burst99').waitFor({state: 'visible', timeout: 12000})
+  report('R03', {generation: final.generation, source_to_visible_ms: performance.now() - mutations})
+  report('R05', {writes: 100, attempts: final.attempts - activeRecord.attempts})
+  assert.equal(final.generation, activeRecord.generation + 1)
+  report('R06', {active_generation: activeRecord.generation, final: final.generation})
+  const sameAttempt = final.attempts
+  writeFileSync(reactive.file, 'graph:burst99')
+  const same = await waitForState(state => state.attempts > sameAttempt && state.status === 'ready')
+  assert.equal(same.generation, final.generation)
+  report('R08', {generation: same.generation, attempts: same.attempts})
+  const old = await projections('generation', watched, '1')
+  assert.match(JSON.stringify(old.graph), /"alpha"/)
+  await projections('pin', watched, '1')
+  let generation = same.generation
+  for (let index = 0; index < 5; index++) {
+    writeFileSync(reactive.file, `graph:extra${index}`)
+    generation = (await waitForState(state => state.generation > generation && state.status === 'ready')).generation
+  }
+  const history = await projections('history', watched)
+  assert.equal(history.retained.length, 4)
+  assert.equal(history.retained[0], 1)
+  const delta = await projections('compare', watched, '1', String(generation))
+  assert(delta.diff.entities.removed.includes('alpha'))
+  assert(delta.diff.relationships.modified.includes('edge'))
+  report('R10', {retained: history.retained, pinned: history.pinned})
+  const previous = await projections('canvas-state', watched)
+  assert.equal(previous.canvas.annotations[0].resolved, false)
+  const edits = await Promise.allSettled([
+    projections('canvas-edit', watched, String(previous.canvas.revision), JSON.stringify({action: 'select', entities: ['anchor'], focus: 'anchor'})),
+    projections('canvas-edit', watched, String(previous.canvas.revision), JSON.stringify({action: 'select', entities: [], focus: null})),
+  ])
+  assert.equal(edits.filter(edit => edit.status === 'fulfilled').length, 1)
+  report('R16', {accepted: 1, conflicts: 1, browser_edits_tested: false})
+  const beforeTamper = await snapshot()
+  const extractor = join(reactive.root, 'extract.py')
+  writeFileSync(extractor, readFileSync(extractor, 'utf8') + '\n# changed after approval\n')
+  const unauthorized = await waitForState(state => state.status === 'stale' && !state.authorized)
+  assert.equal(unauthorized.attempts, beforeTamper.attempts)
+  report('R07', {attempts: unauthorized.attempts, authorized: unauthorized.authorized})
+  let cursor = await projections('events')
+  const oldest = cursor.earliest - 1
+  let canvas = await projections('canvas-state', watched)
+  for (let index = 0; index < 260; index++) {
+    canvas = await projections('canvas-edit', watched, String(canvas.canvas.revision),
+      JSON.stringify({action: 'select', entities: index % 2 ? ['anchor'] : [], focus: null}))
+  }
+  const gap = await projections('events', cursor.epoch, String(oldest))
+  assert.equal(gap.gap, true)
+  assert.equal(gap.events.length, 0)
+  report('R18', {earliest: gap.earliest, latest: gap.latest})
+  await run('runtime', 'stop')
+  await run('runtime', 'start')
+  const restored = await projections('canvas-state', watched)
+  assert.equal(restored.generation, generation)
+  assert.equal(restored.canvas.revision, canvas.canvas.revision)
+  assert.equal((await snapshot()).watching, true)
+  assert.deepEqual((await projections('history', watched)).retained, history.retained)
+  report('R15', {canvas_revision: restored.canvas.revision, generation, watching: true})
+  const activities = await client()
+  const command = await activities.rpc('tools/call', {name: 'which', arguments: {name: 'git', private_argument: 'pass02-private-fixture'}})
+  assert.equal(command.isError, false)
+  const recent = await projections('events')
+  const recorded = recent.events.filter(event => event.activity?.tool === 'which')
+  assert.deepEqual(recorded.map(event => event.kind), ['agent_operation_started', 'agent_operation_completed'])
+  assert(!JSON.stringify(recorded).includes('pass02-private-fixture'))
+  await activities.close()
+  report('R25_metadata', {events: recorded.length, sensitive_argument_present: false})
+  if (process.env.FERRITE_QUALIFY_IDLE === '1') {
+    const reopened = await projections('show', watched)
+    await reactivePage.goto(reopened.url, {timeout: 12000})
+    await visible('extra4').waitFor({state: 'visible', timeout: 12000})
+    const status = await run('runtime', 'status')
+    const ids = [status.pid, status.viewer_pid]
+    const snapshotIdle = () => ids.map(pid => {
+      const counters = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ')
+      const rss = Number(readFileSync(`/proc/${pid}/status`, 'utf8').match(/^VmRSS:\s+(\d+) kB/m)?.[1])
+      return {cpu: Number(counters[11]) + Number(counters[12]), rss}
+    })
+    await delay(1000)
+    let polls = 0
+    reactivePage.on('request', request => { if (new URL(request.url()).pathname.endsWith('/view/state')) polls++ })
+    const start = snapshotIdle()
+    const eventStart = (await projections('events')).latest
+    await delay(60000)
+    const stop = snapshotIdle()
+    const eventEnd = (await projections('events')).latest
+    assert(eventStart === eventEnd)
+    assert(polls < 10)
+    report('R23', {seconds: 60, polls, event_growth: eventEnd - eventStart,
+      ticks: stop.map((process, index) => process.cpu - start[index].cpu),
+      rss_before: start.map(process => process.rss), rss_after: stop.map(process => process.rss)})
+  }
+
+
+  await projections('register', reactive.root, 'fixture', '--authorize')
+  rmSync(join(reactive.root, 'active.marker'), {force: true})
+  writeFileSync(reactive.file, 'slow-long')
+  await until(() => existsSync(join(reactive.root, 'active.marker')))
+  const beforeStop = await run('runtime', 'status')
+  const startedStop = performance.now()
+  await run('runtime', 'stop')
+  await until(() => !live(beforeStop.pid) && (!beforeStop.viewer_pid || !live(beforeStop.viewer_pid)))
+  assert(!existsSync(join(state, 'runtime.sock')))
+  report('R20', {stop_during_extraction_ms: performance.now() - startedStop, viewer_and_daemon_exited: true})
+
 } finally {
   for (const client of openClients) client.kill()
   if (browser) await browser.close()

@@ -11,18 +11,24 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::Operation;
+use crate::{Activity, Operation};
+mod canvas;
 mod children;
+mod graph;
+mod journal;
 mod registry;
+mod scheduler;
+mod watcher;
 pub use children::worker;
 use registry::Registry;
 
@@ -45,7 +51,7 @@ struct Response {
     result: Result<Value, String>,
 }
 
-fn state_directory() -> Result<PathBuf> {
+fn state_path() -> Result<PathBuf> {
     let state = env::var_os("FERRITE_PROJECTION_STATE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -61,6 +67,34 @@ fn state_directory() -> Result<PathBuf> {
         state.is_absolute(),
         "Projection state path must be absolute"
     );
+    Ok(state)
+}
+
+pub fn observe(mut activity: Activity) {
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    let carried = DROPPED.swap(0, Ordering::Relaxed);
+    activity.dropped = carried;
+    let sent = (|| -> Result<()> {
+        let mut stream = connect(&state_path()?.join("runtime.sock"))?;
+        stream.set_nonblocking(true)?;
+        let mut bytes = serde_json::to_vec(&Request {
+            version: VERSION,
+            operation: Operation::Activity { activity },
+        })?;
+        bytes.push(b'\n');
+        ensure!(
+            bytes.len() <= 1024 && stream.write(&bytes)? == bytes.len(),
+            "Activity admission failed"
+        );
+        Ok(())
+    })();
+    if sent.is_err() {
+        DROPPED.fetch_add(carried.saturating_add(1), Ordering::Relaxed);
+    }
+}
+
+fn state_directory() -> Result<PathBuf> {
+    let state = state_path()?;
     fs::create_dir_all(state.parent().context("Missing state parent")?)?;
     match DirBuilder::new().mode(0o700).create(&state) {
         Ok(()) => {}
@@ -212,7 +246,7 @@ pub fn serve() -> Result<()> {
         }
         return Err(error.into());
     }
-    let mut registry = {
+    let registry = {
         let _worker = children::worker_lock(&state)?;
         for item in fs::read_dir(&state)? {
             let item = item?;
@@ -239,56 +273,85 @@ pub fn serve() -> Result<()> {
     if unsafe { libc::listen(listener.as_raw_fd(), 8) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
-    for stream in listener.incoming() {
-        let mut stream = stream?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        let mut line = Vec::new();
-        let read = BufReader::new(&stream)
-            .take(MAX_REQUEST)
-            .read_until(b'\n', &mut line);
-        let mut stop = false;
-        let result = (|| -> Result<Value> {
-            read?;
-            ensure!(
-                line.ends_with(b"\n"),
-                "Missing or oversized runtime request"
-            );
-            let request: Request = serde_json::from_slice(&line)?;
-            ensure!(
-                request.version == VERSION,
-                "Incompatible Ferrite projection protocol"
-            );
-            stop = matches!(request.operation, Operation::Stop);
-            if stop {
-                registry.shutdown();
-                fs::remove_file(&endpoint.0)?;
-                return Ok(json!({"running": false, "version": VERSION}));
+    scheduler::serve(listener, registry)
+}
+
+fn decode(mut stream: &UnixStream) -> Result<Operation> {
+    stream.set_nonblocking(true)?;
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut line = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => anyhow::bail!("Runtime client disconnected before dispatch"),
+            Ok(n) => {
+                line.extend_from_slice(&chunk[..n]);
+                ensure!(
+                    line.len() as u64 <= MAX_REQUEST,
+                    "Oversized runtime request"
+                );
+                if line.ends_with(b"\n") {
+                    break;
+                }
             }
-            let mut peer = libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLRDHUP,
-                revents: 0,
-            };
-            if unsafe { libc::poll(&mut peer, 1, 0) } > 0
-                && peer.revents & (libc::POLLRDHUP | libc::POLLHUP) != 0
-            {
-                bail!("Runtime client disconnected before dispatch");
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                wait_socket(stream, libc::POLLIN, deadline)?;
             }
-            registry.apply(request.operation)
-        })();
-        let response = Response {
-            version: VERSION,
-            result: result.map_err(|error| format!("{error:#}")),
-        };
-        if serde_json::to_writer(&mut stream, &response).is_ok() {
-            let _ = stream.write_all(b"\n");
+            Err(error) => return Err(error.into()),
         }
-        if stop {
-            break;
+        ensure!(
+            Instant::now() < deadline,
+            "Runtime request deadline exceeded"
+        );
+    }
+    let request: Request = serde_json::from_slice(&line)?;
+    ensure!(
+        request.version == VERSION,
+        "Incompatible Ferrite projection protocol"
+    );
+    Ok(request.operation)
+}
+
+fn wait_socket(stream: &UnixStream, events: i16, deadline: Instant) -> Result<()> {
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as i32;
+    ensure!(timeout > 0, "Runtime connection deadline exceeded");
+    let mut poll = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    ensure!(
+        unsafe { libc::poll(&mut poll, 1, timeout) } > 0,
+        "Runtime connection deadline exceeded"
+    );
+    Ok(())
+}
+
+fn reply(mut stream: UnixStream, result: Result<Value>) {
+    let response = Response {
+        version: VERSION,
+        result: result.map_err(|error| format!("{error:#}")),
+    };
+    let Ok(mut bytes) = serde_json::to_vec(&response) else {
+        return;
+    };
+    bytes.push(b'\n');
+    let deadline = Instant::now() + Duration::from_millis(100);
+    let mut offset = 0;
+    while offset < bytes.len() && Instant::now() < deadline {
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if wait_socket(&stream, libc::POLLOUT, deadline).is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
         }
     }
-    Ok(())
 }
 
 struct Endpoint(PathBuf);
