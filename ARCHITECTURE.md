@@ -79,3 +79,11 @@ Run:
 
 The script checks the current crate dependency boundary rules and rejects obvious
 upward dependencies.
+
+## Projection integration audit
+
+The PASS 01 audit identifies the pinned Projections saved-document viewer as
+the reusable presentation boundary. A managed mode needs separate browser
+and parent control credentials. The [source audit and baseline qualification
+report](docs/qualification/pass01-projections.md) records the integration
+decision, reference graph results and the outstanding acceptance gates.
